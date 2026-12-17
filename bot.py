@@ -1427,6 +1427,7 @@ async def queue_saved_rows(
 
     idle = (
         not queue
+        and guild.id not in now_playing
         and not voice.is_playing()
         and not voice.is_paused()
     )
@@ -1462,8 +1463,13 @@ async def queue_saved_rows(
 
         added += 1
 
-    if idle and added:
+    if idle and added and guild.id not in now_playing and guild.voice_client is voice:
         await play_next(guild)
+        if guild.id in now_playing:
+            message = await interaction.channel.send(embed=now_playing_embed(guild), view=MusicView(guild.id))
+            now_playing_messages[guild.id] = message
+            track_bot_message(message)
+            await refresh_now_playing(guild)
 
     return added, failed
 
@@ -1613,6 +1619,8 @@ class EchoDeckBot(commands.Bot):
 
     async def on_guild_remove(self, guild: discord.Guild):
         # Drop any in-memory playback state for the server that removed us.
+        repeat_tracks.discard(guild.id)
+        volumes.pop(guild.id, None)
         queues.pop(guild.id, None)
         now_playing.pop(guild.id, None)
         clear_autodj_station(guild.id)
@@ -2597,6 +2605,9 @@ def now_playing_embed(
         text="Echo Deck"
     )
 
+    state = "Paused" if "paused_at" in track else "Playing"
+    repeat = "on" if guild.id in repeat_tracks else "off"
+    embed.set_footer(text=f"{state} • Volume {volumes.get(guild.id, 100)}% • Repeat {repeat}")
     embed.timestamp = discord.utils.utcnow()
 
     return embed
@@ -2651,7 +2662,7 @@ async def progress_updater(guild: discord.Guild):
             if not (voice.is_playing() or voice.is_paused()):
                 return
 
-            elapsed = time.time() - track.get("started_at", time.time())
+            elapsed = elapsed_seconds(track)
             duration = track.get("duration") or 0
             if duration and elapsed >= duration:
                 return
@@ -2664,128 +2675,124 @@ async def progress_updater(guild: discord.Guild):
         return
 
 
+repeat_tracks: set[int] = set()
+volumes: dict[int, int] = {}
+
+
+def elapsed_seconds(track):
+    return max(0, track.get("paused_at", time.time()) - track.get("started_at", time.time()))
+
+
+async def notice(interaction, message):
+    await interaction.response.send_message(message, ephemeral=True)
+
+
+class VolumeModal(discord.ui.Modal, title="Set player volume"):
+    level = discord.ui.TextInput(label="Volume from 0 to 100", max_length=3)
+
+    async def on_submit(self, interaction):
+        if not can_manage_music(interaction.user):
+            return await notice(interaction, "Manage Server permission required.")
+        value = self.level.value.strip()
+        if not value.isdecimal() or int(value) > 100:
+            return await notice(interaction, "Enter a number from 0 to 100.")
+        volumes[interaction.guild.id] = int(value)
+        voice = interaction.guild.voice_client
+        if voice and isinstance(voice.source, discord.PCMVolumeTransformer):
+            voice.source.volume = int(value) / 100
+        await notice(interaction, f"Player volume set to {int(value)}%.")
+
+
 class MusicView(discord.ui.View):
-    def __init__(self, guild_id: int):
+    def __init__(self, guild_id):
         super().__init__(timeout=None)
         self.guild_id = guild_id
 
-    @discord.ui.button(label="Pause", emoji="\u23F8\uFE0F", style=discord.ButtonStyle.secondary, custom_id="echo_deck_pause")
-    async def pause_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        voice = interaction.guild.voice_client
-        if not voice or not voice.is_playing():
-            await interaction.response.send_message("Nothing is playing.", ephemeral=True)
-            return
-        voice.pause()
-        await interaction.response.send_message("\u23F8\uFE0F Paused.", ephemeral=True)
+    async def interaction_check(self, interaction):
+        if interaction.guild_id != self.guild_id:
+            return False
+        if interaction.data.get("custom_id") in {"skip", "stop", "shuffle", "repeat", "volume", "autodj"}:
+            if not can_manage_music(interaction.user):
+                await notice(interaction, "Manage Server permission required.")
+                return False
+        return True
 
-    @discord.ui.button(label="Resume", emoji="\u25B6\uFE0F", style=discord.ButtonStyle.secondary, custom_id="echo_deck_resume")
-    async def resume_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+    @discord.ui.button(label="Pause / Resume", style=discord.ButtonStyle.primary, custom_id="toggle")
+    async def toggle(self, interaction, button):
         voice = interaction.guild.voice_client
-        if not voice or not voice.is_paused():
-            await interaction.response.send_message("Nothing is paused.", ephemeral=True)
-            return
-        voice.resume()
-        await interaction.response.send_message("\u25B6\uFE0F Resumed.", ephemeral=True)
+        track = now_playing.get(self.guild_id)
+        if voice and track and voice.is_playing():
+            voice.pause()
+            track["paused_at"] = time.time()
+            return await notice(interaction, "Paused.")
+        if voice and track and voice.is_paused():
+            voice.resume()
+            track["started_at"] += time.time() - track.pop("paused_at", time.time())
+            return await notice(interaction, "Resumed.")
+        await notice(interaction, "Nothing is playing.")
 
-    @discord.ui.button(label="Skip", emoji="\u23ED\uFE0F", style=discord.ButtonStyle.secondary, custom_id="echo_deck_skip")
-    async def skip_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.guild is None or not can_manage_music(interaction.user):
-            await interaction.response.send_message("\u274C You need Manage Server permission to skip tracks here.", ephemeral=True)
-            return
+    @discord.ui.button(label="Skip", custom_id="skip")
+    async def skip(self, interaction, button):
         voice = interaction.guild.voice_client
-        if not voice or not voice.is_playing():
-            await interaction.response.send_message("Nothing is playing.", ephemeral=True)
-            return
+        if not voice or not (voice.is_playing() or voice.is_paused()):
+            return await notice(interaction, "Nothing is playing.")
+        repeat_tracks.discard(self.guild_id)
         voice.stop()
-        await interaction.response.send_message("\u23ED\uFE0F Skipped.", ephemeral=True)
+        await notice(interaction, "Skipped. Repeat is off.")
 
-    @discord.ui.button(
-        label="Queue",
-        emoji="📜",
-        style=discord.ButtonStyle.secondary,
-        custom_id="echo_deck_queue",
-    )
-    async def queue_button(
-        self,
-        interaction: discord.Interaction,
-        button: discord.ui.Button,
-    ):
-        queue = get_queue(interaction.guild.id)
-        current = now_playing.get(interaction.guild.id)
-
-        embed = discord.Embed(
-            title="📜 ECHO DECK • QUEUE",
-            colour=PINK,
-        )
-
-        lines = []
-
-        if current:
-            current_requester = (
-                current.get("requested_by_mention")
-                or current.get("requested_by_name")
-                or "Unknown"
-            )
-
-            lines.append(
-                f"**NOW PLAYING**\n"
-                f"{current.get('title', 'Unknown Track')}\n"
-                f"Requested by {current_requester}"
-            )
-
-        if queue:
-            lines.append("\n**UP NEXT**")
-
-            for number, track in enumerate(
-                queue[:10],
-                start=1,
-            ):
-                requester = (
-                    track.get("requested_by_mention")
-                    or track.get("requested_by_name")
-                    or "Unknown"
-                )
-
-                lines.append(
-                    f"`{number:02}` **{track.get('title', 'Unknown Track')}**\n"
-                    f"└ {format_duration(track.get('duration'))} • {requester}"
-                )
-
-            if len(queue) > 10:
-                lines.append(
-                    f"\n…and **{len(queue) - 10}** more tracks."
-                )
-
-        elif current:
-            lines.append("\n**UP NEXT**\nQueue is empty.")
-
-        else:
-            lines.append("Nothing is currently playing or queued.")
-
-        embed.description = "\n".join(lines)
-
-        embed.set_footer(
-            text="ECHO DECK • ECHO DECK"
-        )
-
-        await interaction.response.send_message(
-            embed=embed,
-            ephemeral=True,
-        )
-
-
-    @discord.ui.button(label="Stop", emoji="\u23F9\uFE0F", style=discord.ButtonStyle.secondary, custom_id="echo_deck_stop")
-    async def stop_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.guild is None or not can_manage_music(interaction.user):
-            await interaction.response.send_message("\u274C You need Manage Server permission to stop playback here.", ephemeral=True)
-            return
+    @discord.ui.button(label="Stop", style=discord.ButtonStyle.danger, custom_id="stop")
+    async def stop(self, interaction, button):
+        await interaction.response.defer(ephemeral=True, thinking=True)
         voice = interaction.guild.voice_client
+        repeat_tracks.discard(self.guild_id)
+        clear_autodj_station(self.guild_id)
+        pending = queues.pop(self.guild_id, [])
+        current = now_playing.pop(self.guild_id, None)
         if voice:
-            voice.stop()
-            await voice.disconnect()
-        get_queue(interaction.guild.id).clear()
+            await voice.disconnect(force=True)
+        for track in pending:
+            await cleanup_temp_file(track)
+        if current:
+            await cleanup_temp_file(current)
+            await cleanup_playback_file(current)
         await clear_now_playing(interaction.guild)
-        await interaction.response.send_message("\u23F9\uFE0F Stopped and cleared the queue.", ephemeral=True)
+        await interaction.followup.send("Queue cleared and voice disconnected.", ephemeral=True)
+
+    @discord.ui.button(label="Queue", custom_id="queue")
+    async def queue(self, interaction, button):
+        await queue_command(interaction)
+
+    @discord.ui.button(label="Save", custom_id="save")
+    async def save(self, interaction, button):
+        await favorite(interaction)
+
+    @discord.ui.button(label="Shuffle", row=1, custom_id="shuffle")
+    async def shuffle(self, interaction, button):
+        queue = get_queue(self.guild_id)
+        if len(queue) < 2:
+            return await notice(interaction, "Add at least two upcoming tracks to shuffle.")
+        random.shuffle(queue)
+        await notice(interaction, f"Shuffled {len(queue)} upcoming tracks.")
+
+    @discord.ui.button(label="Repeat", row=1, custom_id="repeat")
+    async def repeat(self, interaction, button):
+        if self.guild_id not in now_playing:
+            return await notice(interaction, "Play a track first.")
+        repeat_tracks.symmetric_difference_update({self.guild_id})
+        enabled = self.guild_id in repeat_tracks
+        await notice(interaction, "Repeating this track." if enabled else "Repeat off.")
+
+    @discord.ui.button(label="Auto-DJ", row=1, custom_id="autodj")
+    async def auto(self, interaction, button):
+        enabled = not await autodj_get(self.guild_id)
+        await autodj_set(self.guild_id, enabled, interaction.user.id)
+        await notice(interaction, "Auto-DJ on." if enabled else "Auto-DJ off.")
+
+    @discord.ui.button(label="Volume", row=1, custom_id="volume")
+    async def volume(self, interaction, button):
+        modal = VolumeModal()
+        modal.level.default = str(volumes.get(self.guild_id, 100))
+        await interaction.response.send_modal(modal)
 
 
 async def download_playback_file(track: dict) -> str:
@@ -2935,7 +2942,9 @@ async def play_next(guild: discord.Guild):
                     previous,
                 )
 
-                if auto_track:
+                if now_playing.get(guild_id) is not previous:
+                    return
+                if auto_track and not queue:
                     queue.append(auto_track)
 
             except Exception as e:
@@ -2961,6 +2970,10 @@ async def play_next(guild: discord.Guild):
             audio_url = await download_playback_file(track)
             track["playback_temp_path"] = audio_url
 
+        if now_playing.get(guild_id) is not track or not voice.is_connected():
+            await cleanup_playback_file(track)
+            await cleanup_temp_file(track)
+            return
         before_options = ""
 
         audio = discord.FFmpegPCMAudio(
@@ -2976,11 +2989,21 @@ async def play_next(guild: discord.Guild):
 
             async def finish():
                 await cleanup_playback_file(track)
-                await cleanup_temp_file(track)
+                if now_playing.get(guild_id) is not track:
+                    await cleanup_temp_file(track)
+                    return
+                if not error and guild_id in repeat_tracks:
+                    queue.insert(0, track)
+                else:
+                    repeat_tracks.discard(guild_id)
+                    await cleanup_temp_file(track)
                 await play_next(guild)
 
             asyncio.run_coroutine_threadsafe(finish(), bot.loop)
 
+        track["started_at"] = time.time()
+        track.pop("paused_at", None)
+        audio = discord.PCMVolumeTransformer(audio, volume=volumes.get(guild_id, 100) / 100)
         voice.play(audio, after=after_play)
 
         # Record history only after Discord accepts playback.
@@ -2996,6 +3019,9 @@ async def play_next(guild: discord.Guild):
         await cleanup_playback_file(track)
         await cleanup_temp_file(track)
 
+        if now_playing.get(guild_id) is not track:
+            return
+        repeat_tracks.discard(guild_id)
         if queue:
             await play_next(guild)
         else:
@@ -3124,6 +3150,7 @@ async def play(
     queue = get_queue(guild.id)
     was_empty = (
         not queue
+        and guild.id not in now_playing
         and not voice.is_playing()
         and not voice.is_paused()
     )
@@ -3215,10 +3242,12 @@ async def queue_remaining_seeds(guild, user, seeds, label, channel):
         track["requested_by_name"] = user.display_name
         track["requested_by_mention"] = user.mention
 
+        if guild.voice_client is not voice or not voice.is_connected():
+            break
         get_queue(guild.id).append(track)
         added += 1
 
-        if not voice.is_playing() and not voice.is_paused():
+        if guild.id not in now_playing and not voice.is_playing() and not voice.is_paused():
             await play_next(guild)
 
     if not added or not channel:
@@ -3242,79 +3271,6 @@ async def queue_remaining_seeds(guild, user, seeds, label, channel):
         pass
 
 
-@bot.tree.command(name="pause", description="Pause the current track")
-async def pause(interaction: discord.Interaction):
-    voice = interaction.guild.voice_client
-    if not voice or not voice.is_playing():
-        await interaction.response.send_message("Nothing is playing.", ephemeral=True)
-        return
-    voice.pause()
-    embed = discord.Embed(title="\u23F8\uFE0F PAUSED", description="Playback has been paused.", colour=PINK)
-    await interaction.response.send_message(embed=embed)
-
-
-@bot.tree.command(name="resume", description="Resume the current track")
-async def resume(interaction: discord.Interaction):
-    voice = interaction.guild.voice_client
-    if not voice or not voice.is_paused():
-        await interaction.response.send_message("Nothing is paused.", ephemeral=True)
-        return
-    voice.resume()
-    embed = discord.Embed(title="\u25B6\uFE0F RESUMED", description="Playback has resumed.", colour=PINK)
-    await interaction.response.send_message(embed=embed)
-
-
-@bot.tree.command(name="skip", description="Skip the current track")
-async def skip(interaction: discord.Interaction):
-    if interaction.guild is None:
-        await interaction.response.send_message("\u274C Only mods can use this.", ephemeral=True)
-        return
-    if not can_manage_music(interaction.user):
-        await interaction.response.send_message("\u274C You need Manage Server permission to skip tracks here.", ephemeral=True)
-        return
-
-    voice = interaction.guild.voice_client
-    if not voice or not (voice.is_playing() or voice.is_paused()):
-        await interaction.response.send_message("Nothing is playing.", ephemeral=True)
-        return
-    voice.stop()
-    embed = discord.Embed(title="\u23ED\uFE0F SKIPPED", description="Moving to the next track.", colour=PINK)
-    await interaction.response.send_message(embed=embed)
-
-
-@bot.tree.command(name="stop", description="Stop playback, clear the queue, and leave voice")
-async def stop(interaction: discord.Interaction):
-    if interaction.guild is None:
-        await interaction.response.send_message("\u274C Only mods can use this.", ephemeral=True)
-        return
-    if not can_manage_music(interaction.user):
-        await interaction.response.send_message("\u274C You need Manage Server permission to stop playback here.", ephemeral=True)
-        return
-
-    voice = interaction.guild.voice_client
-
-    queue = get_queue(interaction.guild.id)
-    for track in queue:
-        await cleanup_temp_file(track)
-    queue.clear()
-
-    current = now_playing.get(interaction.guild.id)
-    if current:
-        await cleanup_temp_file(current)
-
-    await clear_now_playing(interaction.guild)
-
-    if voice:
-        await voice.disconnect()
-
-    embed = discord.Embed(title="\u23F9\uFE0F STOPPED", description="Playback stopped, the queue was cleared, and the bot left voice.", colour=PINK)
-    await interaction.response.send_message(embed=embed)
-
-
-@bot.tree.command(
-    name="queue",
-    description="Show the current Echo Deck queue",
-)
 async def queue_command(
     interaction: discord.Interaction,
 ):
@@ -3422,25 +3378,789 @@ async def queue_command(
     )
 
 
-@bot.tree.command(name="nowplaying", description="Show the current track")
-async def nowplaying(interaction: discord.Interaction):
-    track = now_playing.get(interaction.guild.id)
-    elapsed = max(0, time.time() - track.get("started_at", time.time())) if track else 0
+async def leaderboard(
+    interaction: discord.Interaction,
+):
+    if interaction.guild is None:
+        await interaction.response.send_message(
+            "This command can only be used in the server.",
+            ephemeral=True,
+        )
+        return
+
+    rows = await get_leaderboard(
+        interaction.guild.id
+    )
+
+    embed = discord.Embed(
+        title="🏆 ECHO DECK • LEADERBOARD",
+        description=(
+            "### this server TOP LISTENERS\n"
+            "Ranked by successful song requests."
+        ),
+        colour=PINK,
+    )
+
+    if not rows:
+        embed.add_field(
+            name="NO STATS YET",
+            value=(
+                "Nobody has requested a track yet.\n"
+                "Use `/play` to get on the board."
+            ),
+            inline=False,
+        )
+
+    else:
+        medals = {
+            1: "🥇",
+            2: "🥈",
+            3: "🥉",
+        }
+
+        lines = []
+
+        for position, row in enumerate(
+            rows,
+            start=1,
+        ):
+            rank = medals.get(
+                position,
+                f"`#{position:02}`",
+            )
+
+            duration = format_duration(
+                row["total_duration"]
+            )
+
+            lines.append(
+                f"{rank} **{row['display_name']}**\n"
+                f"└ **{row['songs_requested']}** songs "
+                f"• `{duration}` queued"
+            )
+
+        embed.add_field(
+            name="TOP 10",
+            value="\n\n".join(lines),
+            inline=False,
+        )
+
+        total_requests = sum(
+            row["songs_requested"]
+            for row in rows
+        )
+
+        embed.add_field(
+            name="TOP 10 REQUESTS",
+            value=f"**{total_requests}**",
+            inline=True,
+        )
+
+        embed.add_field(
+            name="CURRENT LEADER",
+            value=f"**{rows[0]['display_name']}**",
+            inline=True,
+        )
+
+    embed.set_footer(
+        text="Echo Deck"
+    )
+
     await interaction.response.send_message(
-        embed=now_playing_embed(interaction.guild, elapsed), ephemeral=True
+        embed=embed
     )
 
 
-@bot.tree.command(name="help", description="Show the Echo Deck commands")
-async def help_command(interaction: discord.Interaction):
+async def mystats(
+    interaction: discord.Interaction,
+):
+    if interaction.guild is None:
+        await interaction.response.send_message(
+            "This command can only be used in the server.",
+            ephemeral=True,
+        )
+        return
+
+    stats = await get_user_stats(
+        interaction.guild.id,
+        interaction.user.id,
+    )
+
+    embed = discord.Embed(
+        title="📊 ECHO DECK • YOUR STATS",
+        colour=PINK,
+    )
+
+    if stats is None:
+        embed.description = (
+            f"### {interaction.user.display_name}\n"
+            "No listening stats yet.\n\n"
+            "Use `/play` to request your first track."
+        )
+
+    else:
+        embed.description = (
+            f"### {interaction.user.display_name}\n"
+            f"ECHO DECK rank **#{stats['rank']}**"
+        )
+
+        embed.add_field(
+            name="🏆 RANK",
+            value=f"**#{stats['rank']}**",
+            inline=True,
+        )
+
+        embed.add_field(
+            name="🎵 REQUESTS",
+            value=f"**{stats['songs_requested']}**",
+            inline=True,
+        )
+
+        embed.add_field(
+            name="⏱️ MUSIC QUEUED",
+            value=(
+                f"**{format_duration(stats['total_duration'])}**"
+            ),
+            inline=True,
+        )
+
+        embed.add_field(
+            name="LAST REQUEST",
+            value=(
+                f"**{stats['last_track'] or 'Unknown'}**"
+            ),
+            inline=False,
+        )
+
+    embed.set_thumbnail(
+        url=interaction.user.display_avatar.url
+    )
+
+    embed.set_footer(
+        text="Echo Deck"
+    )
+
     await interaction.response.send_message(
-        "**Echo Deck commands**\n"
-        "`/play` joins your voice channel and plays a search, link, or audio upload.\n"
-        "`/queue` shows upcoming tracks. `/nowplaying` shows the current track.\n"
-        "`/pause` and `/resume` control playback.\n"
-        "`/skip` advances to the next track. `/stop` clears the queue and leaves voice.\n"
-        "Skip and Stop require Manage Server permission.",
+        embed=embed
+    )
+
+
+async def history(
+    interaction: discord.Interaction,
+):
+    if interaction.guild is None:
+        await interaction.response.send_message(
+            "This command can only be used in the server.",
+            ephemeral=True,
+        )
+        return
+
+    rows = await get_play_history(
+        interaction.guild.id,
+        10,
+    )
+
+    embed = discord.Embed(
+        title="🕘 ECHO DECK • HISTORY",
+        description=(
+            "### RECENTLY PLAYED\n"
+            "The latest tracks played in this server."
+        ),
+        colour=PINK,
+    )
+
+    if not rows:
+        embed.add_field(
+            name="NO HISTORY YET",
+            value=(
+                "Nothing has been played since History was enabled.\n"
+                "Use `/play` to start filling it up."
+            ),
+            inline=False,
+        )
+
+    else:
+        lines = []
+
+        for position, row in enumerate(
+            rows,
+            start=1,
+        ):
+            title = row["title"] or "Unknown Track"
+
+            if len(title) > 72:
+                title = title[:69] + "..."
+
+            if row["url"]:
+                title_text = (
+                    f"[{title}]({row['url']})"
+                )
+            else:
+                title_text = title
+
+            requester = (
+                row["requester_name"]
+                or "Auto-DJ"
+            )
+
+            if row["auto_dj"]:
+                requester_text = "Auto-DJ"
+            else:
+                requester_text = requester
+
+            lines.append(
+                f"`{position:02}` **{title_text}**\n"
+                f"└ `{format_duration(row['duration'])}` "
+                f"• {requester_text} "
+                f"• <t:{row['played_at']}:R>"
+            )
+
+        embed.add_field(
+            name=f"LAST {len(rows)} TRACKS",
+            value="\n\n".join(lines),
+            inline=False,
+        )
+
+    embed.set_footer(
+        text=(
+            "this server • ECHO DECK • "
+            "Echo Deck"
+        )
+    )
+
+    embed.timestamp = discord.utils.utcnow()
+
+    await interaction.response.send_message(
+        embed=embed,
+    )
+
+
+async def favorite(interaction: discord.Interaction):
+    if interaction.guild is None:
+        await interaction.response.send_message(
+            "This command only works in the server.",
+            ephemeral=True,
+        )
+        return
+
+    track = now_playing.get(interaction.guild.id)
+
+    if not track:
+        await interaction.response.send_message(
+            "Nothing is playing right now.",
+            ephemeral=True,
+        )
+        return
+
+    if not track.get("url") or track.get("temp_path"):
+        await interaction.response.send_message(
+            "Temporary uploaded audio can't be saved.",
+            ephemeral=True,
+        )
+        return
+
+    added = await favorite_add(
+        interaction.guild.id,
+        interaction.user.id,
+        interaction.user.display_name,
+        track,
+    )
+
+    embed = discord.Embed(
+        title=(
+            "💗 ECHO DECK • FAVORITED"
+            if added
+            else "💗 ECHO DECK • ALREADY SAVED"
+        ),
+        description=f"## {track.get('title', 'Unknown Track')}",
+        colour=PINK,
+    )
+
+    embed.set_footer(
+        text="Echo Deck"
+    )
+    embed.timestamp = discord.utils.utcnow()
+
+    await interaction.response.send_message(
+        embed=embed,
         ephemeral=True,
+    )
+
+
+async def favorites(interaction: discord.Interaction):
+    if interaction.guild is None:
+        return
+
+    rows = await favorites_get(
+        interaction.guild.id,
+        interaction.user.id,
+    )
+
+    embed = discord.Embed(
+        title="💗 ECHO DECK • FAVORITES",
+        colour=PINK,
+    )
+
+    if not rows:
+        embed.description = (
+            "No favorites yet.\n\n"
+            "Use `/library → Save current track` while a song is playing."
+        )
+
+    else:
+        lines = []
+
+        for number, row in enumerate(rows, 1):
+            title = row["title"]
+
+            if len(title) > 65:
+                title = title[:62] + "..."
+
+            lines.append(
+                f"`{number:02}` **{title}**\n"
+                f"└ `{format_duration(row['duration'])}`"
+            )
+
+        embed.description = "\n\n".join(lines)
+
+    embed.set_footer(
+        text="Echo Deck"
+    )
+
+    await interaction.response.send_message(
+        embed=embed,
+        ephemeral=True,
+    )
+
+
+async def playfavorite(
+    interaction: discord.Interaction,
+    title: str,
+):
+    if not in_voice(interaction):
+        await interaction.response.send_message(
+            "🎧 Join a voice channel first.",
+            ephemeral=True,
+        )
+        return
+
+    row = await favorite_find(
+        interaction.guild.id,
+        interaction.user.id,
+        title,
+    )
+
+    if row is None:
+        await interaction.response.send_message(
+            "Couldn't find that Favorite.",
+            ephemeral=True,
+        )
+        return
+
+    await interaction.response.defer(ephemeral=True, thinking=True)
+
+    added, failed = await queue_saved_rows(
+        interaction,
+        [row],
+    )
+
+    await interaction.followup.send(
+        (
+            f"💗 Queued **{row['title']}**."
+            if added
+            else "❌ Couldn't load that Favorite."
+        ),
+        ephemeral=True,
+    )
+
+
+async def unfavorite(
+    interaction: discord.Interaction,
+    title: str,
+):
+    removed = await favorite_remove(
+        interaction.guild.id,
+        interaction.user.id,
+        title,
+    )
+
+    if removed is None:
+        await interaction.response.send_message(
+            "Couldn't find that Favorite.",
+            ephemeral=True,
+        )
+        return
+
+    await interaction.response.send_message(
+        f"💔 Removed **{removed}** from Favorites.",
+        ephemeral=True,
+    )
+
+
+async def playlist_create(
+    interaction: discord.Interaction,
+    name: str,
+):
+    name = _clean_playlist_name(name)
+
+    created = await playlist_create_db(
+        interaction.guild.id,
+        interaction.user.id,
+        name,
+    )
+
+    if not created:
+        await interaction.response.send_message(
+            "That playlist already exists or the name is invalid.",
+            ephemeral=True,
+        )
+        return
+
+    await interaction.response.send_message(
+        f"📁 Created playlist **{name}**.",
+        ephemeral=True,
+    )
+
+
+async def playlist_list(
+    interaction: discord.Interaction,
+):
+    rows = await playlists_list(
+        interaction.guild.id,
+        interaction.user.id,
+    )
+
+    embed = discord.Embed(
+        title="📁 ECHO DECK • PLAYLISTS",
+        colour=PINK,
+    )
+
+    if not rows:
+        embed.description = "You don't have any playlists yet."
+
+    else:
+        embed.description = "\n\n".join(
+            f"**{row['name']}**\n└ {row['track_count']} tracks"
+            for row in rows
+        )
+
+    embed.set_footer(
+        text="Echo Deck"
+    )
+
+    await interaction.response.send_message(
+        embed=embed,
+        ephemeral=True,
+    )
+
+
+async def playlist_add(
+    interaction: discord.Interaction,
+    name: str,
+):
+    track = now_playing.get(interaction.guild.id)
+
+    if not track:
+        await interaction.response.send_message(
+            "Nothing is playing right now.",
+            ephemeral=True,
+        )
+        return
+
+    if not track.get("url") or track.get("temp_path"):
+        await interaction.response.send_message(
+            "Temporary uploaded audio can't be saved.",
+            ephemeral=True,
+        )
+        return
+
+    result = await playlist_add_db(
+        interaction.guild.id,
+        interaction.user.id,
+        name,
+        track,
+    )
+
+    messages = {
+        "missing": "Couldn't find that playlist.",
+        "full": "That playlist is full — maximum 20 tracks.",
+        "duplicate": "That song is already in the playlist.",
+    }
+
+    if result != "added":
+        await interaction.response.send_message(
+            messages.get(result, "Couldn't add the song."),
+            ephemeral=True,
+        )
+        return
+
+    await interaction.response.send_message(
+        f"➕ Added **{track['title']}** to **{_clean_playlist_name(name)}**.",
+        ephemeral=True,
+    )
+
+
+async def playlist_show(
+    interaction: discord.Interaction,
+    name: str,
+):
+    playlist, tracks = await playlist_get(
+        interaction.guild.id,
+        interaction.user.id,
+        name,
+    )
+
+    if playlist is None:
+        await interaction.response.send_message(
+            "Couldn't find that playlist.",
+            ephemeral=True,
+        )
+        return
+
+    embed = discord.Embed(
+        title="📁 ECHO DECK • PLAYLIST",
+        description=f"## {playlist['name']}",
+        colour=PINK,
+    )
+
+    if not tracks:
+        embed.add_field(
+            name="EMPTY",
+            value="Use `/library → Add current track to playlist` while a song is playing.",
+            inline=False,
+        )
+
+    else:
+        lines = []
+
+        for row in tracks[:20]:
+            title = row["title"]
+
+            if len(title) > 60:
+                title = title[:57] + "..."
+
+            lines.append(
+                f"`{row['position']:02}` **{title}** "
+                f"• `{format_duration(row['duration'])}`"
+            )
+
+        embed.add_field(
+            name=f"TRACKS • {len(tracks)}",
+            value="\n".join(lines),
+            inline=False,
+        )
+
+    embed.set_footer(
+        text="Echo Deck"
+    )
+
+    await interaction.response.send_message(
+        embed=embed,
+        ephemeral=True,
+    )
+
+
+async def playlist_play(
+    interaction: discord.Interaction,
+    name: str,
+):
+    if not in_voice(interaction):
+        await interaction.response.send_message(
+            "🎧 Join a voice channel first.",
+            ephemeral=True,
+        )
+        return
+
+    playlist, tracks = await playlist_get(
+        interaction.guild.id,
+        interaction.user.id,
+        name,
+    )
+
+    if playlist is None:
+        await interaction.response.send_message(
+            "Couldn't find that playlist.",
+            ephemeral=True,
+        )
+        return
+
+    if not tracks:
+        await interaction.response.send_message(
+            "That playlist is empty.",
+            ephemeral=True,
+        )
+        return
+
+    await interaction.response.defer(ephemeral=True, thinking=True)
+
+    added, failed = await queue_saved_rows(
+        interaction,
+        tracks,
+    )
+
+    embed = discord.Embed(
+        title="📁 ECHO DECK • PLAYLIST QUEUED",
+        description=f"## {playlist['name']}",
+        colour=PINK,
+    )
+
+    embed.add_field(
+        name="QUEUED",
+        value=f"**{added}** tracks",
+        inline=True,
+    )
+
+    if failed:
+        embed.add_field(
+            name="FAILED",
+            value=f"**{failed}**",
+            inline=True,
+        )
+
+    embed.set_footer(
+        text="Echo Deck"
+    )
+
+    await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+async def playlist_remove(
+    interaction: discord.Interaction,
+    name: str,
+    position: int,
+):
+    if position < 1:
+        await interaction.response.send_message(
+            "Position must be 1 or higher.",
+            ephemeral=True,
+        )
+        return
+
+    removed = await playlist_remove_db(
+        interaction.guild.id,
+        interaction.user.id,
+        name,
+        position,
+    )
+
+    if removed is None:
+        await interaction.response.send_message(
+            "Couldn't find that playlist track.",
+            ephemeral=True,
+        )
+        return
+
+    await interaction.response.send_message(
+        f"➖ Removed **{removed}**.",
+        ephemeral=True,
+    )
+
+
+async def playlist_delete(
+    interaction: discord.Interaction,
+    name: str,
+):
+    deleted = await playlist_delete_db(
+        interaction.guild.id,
+        interaction.user.id,
+        name,
+    )
+
+    if deleted is None:
+        await interaction.response.send_message(
+            "Couldn't find that playlist.",
+            ephemeral=True,
+        )
+        return
+
+    await interaction.response.send_message(
+        f"🗑️ Deleted playlist **{deleted}**.",
+        ephemeral=True,
+    )
+
+
+LIBRARY_ACTIONS = {
+    "My favorites": favorites,
+    "Save current track": favorite,
+    "Play a favorite": playfavorite,
+    "Remove a favorite": unfavorite,
+    "My playlists": playlist_list,
+    "Create playlist": playlist_create,
+    "Add current track to playlist": playlist_add,
+    "View playlist": playlist_show,
+    "Play playlist": playlist_play,
+    "Remove track from playlist": playlist_remove,
+    "Delete playlist": playlist_delete,
+    "Recent tracks": history,
+    "My stats": mystats,
+    "Server leaderboard": leaderboard,
+}
+
+
+class LibraryModal(discord.ui.Modal):
+    def __init__(self, label, action):
+        super().__init__(title=label)
+        self.action = action
+        favorite_action = action in (playfavorite, unfavorite)
+        self.query = discord.ui.TextInput(
+            label="Track title" if favorite_action else "Playlist name",
+            max_length=200 if favorite_action else 50,
+        )
+        self.add_item(self.query)
+        if action is playlist_remove:
+            self.position = discord.ui.TextInput(label="Track number", max_length=5)
+            self.add_item(self.position)
+
+    async def on_submit(self, interaction):
+        query = self.query.value.strip()
+        if not query:
+            return await notice(interaction, "Enter a title or name.")
+        if self.action is playlist_remove:
+            number = self.position.value.strip()
+            if not number.isdecimal() or int(number) < 1:
+                return await notice(interaction, "Enter a track number starting at 1.")
+            return await self.action(interaction, query, int(number))
+        await self.action(interaction, query)
+
+
+class LibraryView(discord.ui.View):
+    @discord.ui.select(placeholder="Choose a library action", options=[
+        discord.SelectOption(label=label) for label in LIBRARY_ACTIONS
+    ])
+    async def select_action(self, interaction, select):
+        label = select.values[0]
+        action = LIBRARY_ACTIONS[label]
+        if action in (favorite, favorites, playlist_list, history, mystats, leaderboard):
+            return await action(interaction)
+        await interaction.response.send_modal(LibraryModal(label, action))
+
+
+@bot.tree.command(name="player", description="Open the player and queue controls")
+async def player(interaction: discord.Interaction):
+    guild = interaction.guild
+    track = now_playing.get(guild.id)
+    embed = now_playing_embed(guild, elapsed_seconds(track) if track else 0)
+    await interaction.response.send_message(embed=embed, view=MusicView(guild.id), ephemeral=True)
+
+
+@bot.tree.command(name="library", description="Favorites, playlists, history and stats")
+async def library(interaction: discord.Interaction):
+    await interaction.response.send_message(
+        "Your library for this server", view=LibraryView(), ephemeral=True
+    )
+
+
+@bot.tree.command(name="help", description="Learn how to play and save music")
+async def help_command(interaction: discord.Interaction):
+    await notice(
+        interaction,
+        "**Music controls**\n"
+        "`/play` joins voice and plays a search, link or upload.\n"
+        "`/player` opens playback controls, the queue and Save.\n"
+        "`/library` opens favorites, playlists, history and stats.\n"
+        "`/help` shows this guide.\n"
+        "Skip, Stop, Shuffle, Repeat, Auto-DJ and Volume require Manage Server. "
+        "Stop clears the queue and leaves voice. Skip turns repeat off.",
     )
 
 

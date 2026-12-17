@@ -11,19 +11,18 @@ Echo Deck is a Discord music bot you run yourself. It joins a voice channel, pla
 5. Run `docker compose up -d --build`. Run `docker compose logs -f` to check that the bot synced its commands and connected to Discord.
 6. Join a voice channel and run `/play` from a text channel on that server.
 
-## Commands
+## Four slash commands
 
-| Command | What it does |
+| Command | Action |
 | --- | --- |
-| `/play` | Joins voice and plays a search, supported link, or audio upload. |
-| `/queue` | Shows upcoming tracks. |
-| `/nowplaying` | Shows the current track. |
-| `/pause` and `/resume` | Control playback. |
-| `/skip` | Advances to the next track. |
-| `/stop` | Clears the queue and leaves voice. |
-| `/help` | Lists the commands. |
+| `/play` | Join your voice channel and play a search, link or audio upload. |
+| `/player` | Open the current track, queue and playback controls. |
+| `/library` | Save and play favorites, manage playlists or check recent tracks and stats. |
+| `/help` | Show a quick guide in Discord. |
 
-Skip and Stop require Manage Server permission or equivalent. Music provider availability can change. Some links supply track information that Echo Deck uses to find playable audio.
+Pause / Resume, Queue and Save are available to everyone. Skip, Stop, Shuffle, Repeat, Auto-DJ and Volume require Manage Server or equivalent. Repeat loops the current track. Skip cancels repeat. Stop clears the queue and disconnects from voice.
+
+Volume is shared across the server and resets when the bot restarts. Auto-DJ, listening history, request stats, favorites and playlists are stored in SQLite. Keep the database when upgrading. Use the same Discord application and restart the bot to sync the new command list.
 
 ## Run with Python
 
