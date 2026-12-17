@@ -1,0 +1,10 @@
+services:
+  echo-deck:
+    build: .
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - echo_deck_data:/app/data
+volumes:
+  echo_deck_data:
