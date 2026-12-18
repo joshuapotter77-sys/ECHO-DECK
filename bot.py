@@ -6,6 +6,7 @@ import time
 import asyncio
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs, quote
 import aiohttp
@@ -22,8 +23,7 @@ if os.access(".env", os.R_OK):
 
 PINK = 0xFF1493
 
-intents = discord.Intents.default()
-intents.voice_states = True
+intents = discord.Intents(guilds=True, voice_states=True)
 
 queues: dict[int, list[dict]] = {}
 now_playing: dict[int, dict] = {}
@@ -31,18 +31,16 @@ now_playing_messages: dict[int, discord.Message] = {}
 progress_tasks: dict[int, asyncio.Task] = {}
 
 TEMP_DIR = Path("/tmp/echo-deck")
-TEMP_DIR.mkdir(parents=True, exist_ok=True)
 
 # Only messages created by this bot are ever tracked for cleanup.
 bot_messages: dict[int, list[discord.Message]] = {}
 
 
 STATS_DB = Path(os.environ.get("ECHO_DECK_STATS_DB", "data/media_stats.db"))
-STATS_DB.parent.mkdir(parents=True, exist_ok=True)
 
 
 def init_stats_db():
-    with sqlite3.connect(STATS_DB) as db:
+    with closing(sqlite3.connect(STATS_DB)) as db, db:
         db.execute("""
             CREATE TABLE IF NOT EXISTS media_stats (
                 guild_id INTEGER NOT NULL,
@@ -157,7 +155,7 @@ def _record_song_request_sync(
     title: str,
     duration: int,
 ):
-    with sqlite3.connect(STATS_DB) as db:
+    with closing(sqlite3.connect(STATS_DB)) as db, db:
         db.execute(
             """
             INSERT INTO media_stats (
@@ -213,7 +211,7 @@ async def record_song_request(
 
 
 def _get_leaderboard_sync(guild_id: int):
-    with sqlite3.connect(STATS_DB) as db:
+    with closing(sqlite3.connect(STATS_DB)) as db, db:
         db.row_factory = sqlite3.Row
 
         return db.execute(
@@ -241,7 +239,7 @@ async def get_leaderboard(guild_id: int):
 
 
 def _get_user_stats_sync(guild_id: int, user_id: int):
-    with sqlite3.connect(STATS_DB) as db:
+    with closing(sqlite3.connect(STATS_DB)) as db, db:
         db.row_factory = sqlite3.Row
 
         row = db.execute(
@@ -294,7 +292,7 @@ def _record_play_history_sync(
     guild_id: int,
     track: dict,
 ):
-    with sqlite3.connect(STATS_DB) as db:
+    with closing(sqlite3.connect(STATS_DB)) as db, db:
         db.execute(
             """
             INSERT INTO play_history (
@@ -348,8 +346,9 @@ async def record_play_history(
 def _get_play_history_sync(
     guild_id: int,
     limit: int = 10,
+    requester_id: int | None = None,
 ):
-    with sqlite3.connect(STATS_DB) as db:
+    with closing(sqlite3.connect(STATS_DB)) as db, db:
         db.row_factory = sqlite3.Row
 
         return db.execute(
@@ -366,11 +365,14 @@ def _get_play_history_sync(
                 auto_dj
             FROM play_history
             WHERE guild_id = ?
+              AND (? IS NULL OR (requester_id = ? AND auto_dj = 0))
             ORDER BY played_at DESC, id DESC
             LIMIT ?
             """,
             (
                 guild_id,
+                requester_id,
+                requester_id,
                 max(1, min(int(limit), 20)),
             ),
         ).fetchall()
@@ -379,11 +381,13 @@ def _get_play_history_sync(
 async def get_play_history(
     guild_id: int,
     limit: int = 10,
+    requester_id: int | None = None,
 ):
     return await asyncio.to_thread(
         _get_play_history_sync,
         guild_id,
         limit,
+        requester_id,
     )
 
 
@@ -401,7 +405,7 @@ def _favorite_add_sync(
     display_name: str,
     track: dict,
 ):
-    with sqlite3.connect(STATS_DB) as db:
+    with closing(sqlite3.connect(STATS_DB)) as db, db:
         cur = db.execute(
             """
             INSERT OR IGNORE INTO favorites (
@@ -449,7 +453,7 @@ async def favorite_add(
 
 
 def _favorites_get_sync(guild_id: int, user_id: int):
-    with sqlite3.connect(STATS_DB) as db:
+    with closing(sqlite3.connect(STATS_DB)) as db, db:
         db.row_factory = sqlite3.Row
         return db.execute(
             """
@@ -477,7 +481,7 @@ def _favorite_find_sync(
     user_id: int,
     text: str,
 ):
-    with sqlite3.connect(STATS_DB) as db:
+    with closing(sqlite3.connect(STATS_DB)) as db, db:
         db.row_factory = sqlite3.Row
         text = text.strip()
 
@@ -524,7 +528,7 @@ def _favorite_remove_sync(
     user_id: int,
     text: str,
 ):
-    with sqlite3.connect(STATS_DB) as db:
+    with closing(sqlite3.connect(STATS_DB)) as db, db:
         db.row_factory = sqlite3.Row
         text = text.strip()
 
@@ -588,7 +592,7 @@ def _playlist_create_sync(
         return False
 
     try:
-        with sqlite3.connect(STATS_DB) as db:
+        with closing(sqlite3.connect(STATS_DB)) as db, db:
             db.execute(
                 """
                 INSERT INTO playlists (
@@ -630,7 +634,7 @@ def _playlists_list_sync(
     guild_id: int,
     user_id: int,
 ):
-    with sqlite3.connect(STATS_DB) as db:
+    with closing(sqlite3.connect(STATS_DB)) as db, db:
         db.row_factory = sqlite3.Row
 
         return db.execute(
@@ -667,7 +671,7 @@ def _playlist_get_sync(
     user_id: int,
     name: str,
 ):
-    with sqlite3.connect(STATS_DB) as db:
+    with closing(sqlite3.connect(STATS_DB)) as db, db:
         db.row_factory = sqlite3.Row
 
         playlist = db.execute(
@@ -721,7 +725,7 @@ def _playlist_add_sync(
     name: str,
     track: dict,
 ):
-    with sqlite3.connect(STATS_DB) as db:
+    with closing(sqlite3.connect(STATS_DB)) as db, db:
         db.row_factory = sqlite3.Row
 
         playlist = db.execute(
@@ -824,7 +828,7 @@ def _playlist_remove_sync(
     name: str,
     position: int,
 ):
-    with sqlite3.connect(STATS_DB) as db:
+    with closing(sqlite3.connect(STATS_DB)) as db, db:
         db.row_factory = sqlite3.Row
 
         playlist = db.execute(
@@ -906,7 +910,7 @@ def _playlist_delete_sync(
     user_id: int,
     name: str,
 ):
-    with sqlite3.connect(STATS_DB) as db:
+    with closing(sqlite3.connect(STATS_DB)) as db, db:
         db.row_factory = sqlite3.Row
 
         row = db.execute(
@@ -957,7 +961,7 @@ async def playlist_delete_db(
 
 
 def _autodj_get_sync(guild_id: int) -> bool:
-    with sqlite3.connect(STATS_DB) as db:
+    with closing(sqlite3.connect(STATS_DB)) as db, db:
         row = db.execute(
             """
             SELECT autodj_enabled
@@ -982,7 +986,7 @@ def _autodj_set_sync(
     enabled: bool,
     user_id: int,
 ):
-    with sqlite3.connect(STATS_DB) as db:
+    with closing(sqlite3.connect(STATS_DB)) as db, db:
         db.execute(
             """
             INSERT INTO guild_settings (
@@ -1023,7 +1027,7 @@ async def autodj_set(
 
 
 def _autodj_recent_sync(guild_id: int):
-    with sqlite3.connect(STATS_DB) as db:
+    with closing(sqlite3.connect(STATS_DB)) as db, db:
         db.row_factory = sqlite3.Row
 
         return db.execute(
@@ -1342,7 +1346,7 @@ async def build_autodj_track(guild: discord.Guild, previous: dict):
 
     # 4. Saved favourites, then older history, before giving up.
     def load_saved_rows():
-        with sqlite3.connect(STATS_DB) as db:
+        with closing(sqlite3.connect(STATS_DB)) as db, db:
             db.row_factory = sqlite3.Row
 
             favorites = db.execute(
@@ -1409,19 +1413,38 @@ async def build_autodj_track(guild: discord.Guild, previous: dict):
     return None
 
 
+class VoiceUnavailable(Exception):
+    """Safe instructions for the requesting user."""
+
+
+async def join_player(interaction):
+    guild = interaction.guild
+    channel = getattr(interaction.user.voice, "channel", None)
+    if not channel:
+        raise VoiceUnavailable("Join a voice channel first.")
+    voice = guild.voice_client
+    if voice:
+        if not voice.is_connected():
+            raise VoiceUnavailable("Voice is reconnecting. Try again shortly.")
+        if voice.channel != channel:
+            raise VoiceUnavailable("Join my current voice channel to queue music.")
+        return voice
+    permissions = channel.permissions_for(guild.me)
+    if not permissions.connect or not permissions.speak:
+        raise VoiceUnavailable("I need Connect and Speak in this voice channel.")
+    try:
+        return await channel.connect()
+    except Exception as error:
+        print(f"Voice connection failed: {type(error).__name__}", flush=True)
+        raise VoiceUnavailable("Could not join voice. Check the channel and try again.") from error
+
+
 async def queue_saved_rows(
     interaction: discord.Interaction,
     rows,
 ):
     guild = interaction.guild
-    channel = interaction.user.voice.channel
-    voice = guild.voice_client
-
-    if voice and voice.is_connected():
-        if voice.channel != channel:
-            await voice.move_to(channel)
-    else:
-        voice = await channel.connect()
+    voice = await join_player(interaction)
 
     queue = get_queue(guild.id)
 
@@ -1474,7 +1497,6 @@ async def queue_saved_rows(
     return added, failed
 
 
-init_stats_db()
 
 
 def track_bot_message(message: discord.Message):
@@ -1587,31 +1609,10 @@ class EchoDeckBot(commands.Bot):
     async def setup_hook(self):
         # Commands are registered once, globally, so every server the bot
         # joins gets the same set without a per-server copy.
-        self._cleaned_guild_ids: set[int] = set()
         global_synced = await self.tree.sync()
         print(f"Synced {len(global_synced)} global command(s)", flush=True)
 
-    async def _remove_server_copies(self, guild: discord.Guild):
-        """Clear server-specific command copies left by the old single-server
-        setup. Without this, Discord would show every command twice."""
-        if guild.id in self._cleaned_guild_ids:
-            return
-        self._cleaned_guild_ids.add(guild.id)
-        existing = await self.tree.fetch_commands(guild=guild)
-        if not existing:
-            return
-        self.tree.clear_commands(guild=guild)
-        await self.tree.sync(guild=guild)
-        print(f"Removed {len(existing)} duplicate server command(s) from {guild.id}", flush=True)
-
-
     async def on_ready(self):
-        for guild in self.guilds:
-            try:
-                await self._remove_server_copies(guild)
-            except discord.HTTPException as error:
-                print(f"Server command cleanup failed for {guild.id}: {error}", flush=True)
-            await asyncio.sleep(0.5)
         print(f"Ready in {len(self.guilds)} server(s)", flush=True)
 
     async def on_guild_join(self, guild: discord.Guild):
@@ -1632,7 +1633,8 @@ class EchoDeckBot(commands.Bot):
         print(f"Removed from server {guild.id}", flush=True)
 
 
-bot = EchoDeckBot(command_prefix="!", intents=intents, tree_cls=GuildOnlyTree)
+bot = EchoDeckBot(command_prefix="!", intents=intents, tree_cls=GuildOnlyTree,
+               allowed_mentions=discord.AllowedMentions.none())
 
 
 def can_manage_music(member: discord.Member) -> bool:
@@ -2711,6 +2713,11 @@ class MusicView(discord.ui.View):
     async def interaction_check(self, interaction):
         if interaction.guild_id != self.guild_id:
             return False
+        if interaction.data.get("custom_id") == "toggle":
+            voice = interaction.guild.voice_client
+            if voice and getattr(interaction.user.voice, "channel", None) != voice.channel:
+                await notice(interaction, "Join my voice channel to pause or resume.")
+                return False
         if interaction.data.get("custom_id") in {"skip", "stop", "shuffle", "repeat", "volume", "autodj"}:
             if not can_manage_music(interaction.user):
                 await notice(interaction, "Manage Server permission required.")
@@ -2764,7 +2771,7 @@ class MusicView(discord.ui.View):
 
     @discord.ui.button(label="Save", custom_id="save")
     async def save(self, interaction, button):
-        await favorite(interaction)
+        await run_library(interaction, favorite)
 
     @discord.ui.button(label="Shuffle", row=1, custom_id="shuffle")
     async def shuffle(self, interaction, button):
@@ -2784,9 +2791,10 @@ class MusicView(discord.ui.View):
 
     @discord.ui.button(label="Auto-DJ", row=1, custom_id="autodj")
     async def auto(self, interaction, button):
+        await interaction.response.defer(ephemeral=True, thinking=True)
         enabled = not await autodj_get(self.guild_id)
         await autodj_set(self.guild_id, enabled, interaction.user.id)
-        await notice(interaction, "Auto-DJ on." if enabled else "Auto-DJ off.")
+        await interaction.followup.send("Auto-DJ on." if enabled else "Auto-DJ off.", ephemeral=True)
 
     @discord.ui.button(label="Volume", row=1, custom_id="volume")
     async def volume(self, interaction, button):
@@ -3064,22 +3072,11 @@ async def play(
 
     await interaction.response.defer()
 
-    channel = interaction.user.voice.channel
     guild = interaction.guild
-    voice = guild.voice_client
-
     try:
-        if voice and voice.is_connected():
-            if voice.channel != channel:
-                await voice.move_to(channel)
-        else:
-            voice = await channel.connect()
-    except Exception as e:
-        await interaction.followup.send(
-            f"❌ Couldn't join the voice channel: `{e}`",
-            ephemeral=True
-        )
-        return
+        voice = await join_player(interaction)
+    except VoiceUnavailable as error:
+        return await interaction.followup.send(str(error), ephemeral=True)
 
     temp_path = None
     extra_seeds, collection_label = [], ""
@@ -3098,9 +3095,9 @@ async def play(
         if service != "playable":
             try:
                 seeds, collection_label = await resolve_music_link(query)
-            except Exception as e:
+            except Exception:
                 await interaction.followup.send(
-                    f"❌ Couldn't read that link.\n`{e}`", ephemeral=True
+                    "❌ Could not read that link. Check the URL or try a search.", ephemeral=True
                 )
                 return
 
@@ -3129,7 +3126,7 @@ async def play(
         else:
             track = await extract_track(query)
 
-    except Exception as e:
+    except Exception:
         if temp_path:
             try:
                 Path(temp_path).unlink(missing_ok=True)
@@ -3137,7 +3134,7 @@ async def play(
                 pass
 
         await interaction.followup.send(
-            f"❌ Couldn't load that audio.\n`{e}`",
+            "❌ Could not load that audio. Try another source.",
             ephemeral=True
         )
         return
@@ -3382,7 +3379,7 @@ async def leaderboard(
     interaction: discord.Interaction,
 ):
     if interaction.guild is None:
-        await interaction.response.send_message(
+        await interaction.followup.send(
             "This command can only be used in the server.",
             ephemeral=True,
         )
@@ -3466,16 +3463,14 @@ async def leaderboard(
         text="Echo Deck"
     )
 
-    await interaction.response.send_message(
-        embed=embed
-    )
+    await interaction.followup.send(embed=embed, ephemeral=True)
 
 
 async def mystats(
     interaction: discord.Interaction,
 ):
     if interaction.guild is None:
-        await interaction.response.send_message(
+        await interaction.followup.send(
             "This command can only be used in the server.",
             ephemeral=True,
         )
@@ -3540,104 +3535,40 @@ async def mystats(
         text="Echo Deck"
     )
 
-    await interaction.response.send_message(
-        embed=embed
-    )
+    await interaction.followup.send(embed=embed, ephemeral=True)
 
 
-async def history(
-    interaction: discord.Interaction,
-):
-    if interaction.guild is None:
-        await interaction.response.send_message(
-            "This command can only be used in the server.",
-            ephemeral=True,
-        )
-        return
+async def my_history(interaction):
+    await history(interaction, personal=True)
 
+
+async def history(interaction: discord.Interaction, *, personal=False):
     rows = await get_play_history(
-        interaction.guild.id,
-        10,
+        interaction.guild.id, 10, interaction.user.id if personal else None
     )
-
     embed = discord.Embed(
-        title="🕘 ECHO DECK • HISTORY",
-        description=(
-            "### RECENTLY PLAYED\n"
-            "The latest tracks played in this server."
-        ),
+        title="My recent requests" if personal else "Recent tracks in this server",
         colour=PINK,
     )
-
     if not rows:
-        embed.add_field(
-            name="NO HISTORY YET",
-            value=(
-                "Nothing has been played since History was enabled.\n"
-                "Use `/play` to start filling it up."
-            ),
-            inline=False,
-        )
-
-    else:
-        lines = []
-
-        for position, row in enumerate(
-            rows,
-            start=1,
-        ):
-            title = row["title"] or "Unknown Track"
-
-            if len(title) > 72:
-                title = title[:69] + "..."
-
-            if row["url"]:
-                title_text = (
-                    f"[{title}]({row['url']})"
-                )
-            else:
-                title_text = title
-
-            requester = (
-                row["requester_name"]
-                or "Auto-DJ"
-            )
-
-            if row["auto_dj"]:
-                requester_text = "Auto-DJ"
-            else:
-                requester_text = requester
-
-            lines.append(
-                f"`{position:02}` **{title_text}**\n"
-                f"└ `{format_duration(row['duration'])}` "
-                f"• {requester_text} "
-                f"• <t:{row['played_at']}:R>"
-            )
-
-        embed.add_field(
-            name=f"LAST {len(rows)} TRACKS",
-            value="\n\n".join(lines),
-            inline=False,
-        )
-
-    embed.set_footer(
-        text=(
-            "this server • ECHO DECK • "
-            "Echo Deck"
-        )
-    )
-
-    embed.timestamp = discord.utils.utcnow()
-
-    await interaction.response.send_message(
-        embed=embed,
-    )
+        embed.description = "No matching plays yet. Use /play to start."
+    for position, row in enumerate(rows, 1):
+        title = discord.utils.escape_markdown((row["title"] or "Unknown track")[:80])
+        who = "Auto-DJ" if row["auto_dj"] else row["requester_name"] or "Unknown"
+        details = f"{format_duration(row['duration'])} • <t:{row['played_at']}:R>"
+        if not personal:
+            details += " • " + discord.utils.escape_markdown(who[:50])
+        url = row["url"] or ""
+        if re.fullmatch(r"https://[A-Za-z0-9./_?=&%-]{1,180}", url):
+            details += f" • [Open track]({url})"
+        # One field per track keeps long histories inside Discord's field limits.
+        embed.add_field(name=f"{position}. {title}", value=details, inline=False)
+    await interaction.followup.send(embed=embed, ephemeral=True)
 
 
 async def favorite(interaction: discord.Interaction):
     if interaction.guild is None:
-        await interaction.response.send_message(
+        await interaction.followup.send(
             "This command only works in the server.",
             ephemeral=True,
         )
@@ -3646,14 +3577,14 @@ async def favorite(interaction: discord.Interaction):
     track = now_playing.get(interaction.guild.id)
 
     if not track:
-        await interaction.response.send_message(
+        await interaction.followup.send(
             "Nothing is playing right now.",
             ephemeral=True,
         )
         return
 
     if not track.get("url") or track.get("temp_path"):
-        await interaction.response.send_message(
+        await interaction.followup.send(
             "Temporary uploaded audio can't be saved.",
             ephemeral=True,
         )
@@ -3681,7 +3612,7 @@ async def favorite(interaction: discord.Interaction):
     )
     embed.timestamp = discord.utils.utcnow()
 
-    await interaction.response.send_message(
+    await interaction.followup.send(
         embed=embed,
         ephemeral=True,
     )
@@ -3727,7 +3658,7 @@ async def favorites(interaction: discord.Interaction):
         text="Echo Deck"
     )
 
-    await interaction.response.send_message(
+    await interaction.followup.send(
         embed=embed,
         ephemeral=True,
     )
@@ -3738,7 +3669,7 @@ async def playfavorite(
     title: str,
 ):
     if not in_voice(interaction):
-        await interaction.response.send_message(
+        await interaction.followup.send(
             "🎧 Join a voice channel first.",
             ephemeral=True,
         )
@@ -3751,13 +3682,12 @@ async def playfavorite(
     )
 
     if row is None:
-        await interaction.response.send_message(
+        await interaction.followup.send(
             "Couldn't find that Favorite.",
             ephemeral=True,
         )
         return
 
-    await interaction.response.defer(ephemeral=True, thinking=True)
 
     added, failed = await queue_saved_rows(
         interaction,
@@ -3785,13 +3715,13 @@ async def unfavorite(
     )
 
     if removed is None:
-        await interaction.response.send_message(
+        await interaction.followup.send(
             "Couldn't find that Favorite.",
             ephemeral=True,
         )
         return
 
-    await interaction.response.send_message(
+    await interaction.followup.send(
         f"💔 Removed **{removed}** from Favorites.",
         ephemeral=True,
     )
@@ -3810,13 +3740,13 @@ async def playlist_create(
     )
 
     if not created:
-        await interaction.response.send_message(
+        await interaction.followup.send(
             "That playlist already exists or the name is invalid.",
             ephemeral=True,
         )
         return
 
-    await interaction.response.send_message(
+    await interaction.followup.send(
         f"📁 Created playlist **{name}**.",
         ephemeral=True,
     )
@@ -3848,7 +3778,7 @@ async def playlist_list(
         text="Echo Deck"
     )
 
-    await interaction.response.send_message(
+    await interaction.followup.send(
         embed=embed,
         ephemeral=True,
     )
@@ -3861,14 +3791,14 @@ async def playlist_add(
     track = now_playing.get(interaction.guild.id)
 
     if not track:
-        await interaction.response.send_message(
+        await interaction.followup.send(
             "Nothing is playing right now.",
             ephemeral=True,
         )
         return
 
     if not track.get("url") or track.get("temp_path"):
-        await interaction.response.send_message(
+        await interaction.followup.send(
             "Temporary uploaded audio can't be saved.",
             ephemeral=True,
         )
@@ -3888,13 +3818,13 @@ async def playlist_add(
     }
 
     if result != "added":
-        await interaction.response.send_message(
+        await interaction.followup.send(
             messages.get(result, "Couldn't add the song."),
             ephemeral=True,
         )
         return
 
-    await interaction.response.send_message(
+    await interaction.followup.send(
         f"➕ Added **{track['title']}** to **{_clean_playlist_name(name)}**.",
         ephemeral=True,
     )
@@ -3911,7 +3841,7 @@ async def playlist_show(
     )
 
     if playlist is None:
-        await interaction.response.send_message(
+        await interaction.followup.send(
             "Couldn't find that playlist.",
             ephemeral=True,
         )
@@ -3954,7 +3884,7 @@ async def playlist_show(
         text="Echo Deck"
     )
 
-    await interaction.response.send_message(
+    await interaction.followup.send(
         embed=embed,
         ephemeral=True,
     )
@@ -3965,7 +3895,7 @@ async def playlist_play(
     name: str,
 ):
     if not in_voice(interaction):
-        await interaction.response.send_message(
+        await interaction.followup.send(
             "🎧 Join a voice channel first.",
             ephemeral=True,
         )
@@ -3978,20 +3908,19 @@ async def playlist_play(
     )
 
     if playlist is None:
-        await interaction.response.send_message(
+        await interaction.followup.send(
             "Couldn't find that playlist.",
             ephemeral=True,
         )
         return
 
     if not tracks:
-        await interaction.response.send_message(
+        await interaction.followup.send(
             "That playlist is empty.",
             ephemeral=True,
         )
         return
 
-    await interaction.response.defer(ephemeral=True, thinking=True)
 
     added, failed = await queue_saved_rows(
         interaction,
@@ -4030,7 +3959,7 @@ async def playlist_remove(
     position: int,
 ):
     if position < 1:
-        await interaction.response.send_message(
+        await interaction.followup.send(
             "Position must be 1 or higher.",
             ephemeral=True,
         )
@@ -4044,13 +3973,13 @@ async def playlist_remove(
     )
 
     if removed is None:
-        await interaction.response.send_message(
+        await interaction.followup.send(
             "Couldn't find that playlist track.",
             ephemeral=True,
         )
         return
 
-    await interaction.response.send_message(
+    await interaction.followup.send(
         f"➖ Removed **{removed}**.",
         ephemeral=True,
     )
@@ -4067,13 +3996,13 @@ async def playlist_delete(
     )
 
     if deleted is None:
-        await interaction.response.send_message(
+        await interaction.followup.send(
             "Couldn't find that playlist.",
             ephemeral=True,
         )
         return
 
-    await interaction.response.send_message(
+    await interaction.followup.send(
         f"🗑️ Deleted playlist **{deleted}**.",
         ephemeral=True,
     )
@@ -4092,9 +4021,22 @@ LIBRARY_ACTIONS = {
     "Remove track from playlist": playlist_remove,
     "Delete playlist": playlist_delete,
     "Recent tracks": history,
+    "My recent requests": my_history,
     "My stats": mystats,
     "Server leaderboard": leaderboard,
 }
+
+
+async def run_library(interaction, action, *args):
+    # Modals must open immediately. Only defer once the user has submitted.
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        await action(interaction, *args)
+    except VoiceUnavailable as error:
+        await interaction.followup.send(str(error), ephemeral=True)
+    except sqlite3.Error as error:
+        print(f"Library failed: {type(error).__name__}", flush=True)
+        await interaction.followup.send("Library unavailable. Try again shortly.", ephemeral=True)
 
 
 class LibraryModal(discord.ui.Modal):
@@ -4119,8 +4061,8 @@ class LibraryModal(discord.ui.Modal):
             number = self.position.value.strip()
             if not number.isdecimal() or int(number) < 1:
                 return await notice(interaction, "Enter a track number starting at 1.")
-            return await self.action(interaction, query, int(number))
-        await self.action(interaction, query)
+            return await run_library(interaction, self.action, query, int(number))
+        await run_library(interaction, self.action, query)
 
 
 class LibraryView(discord.ui.View):
@@ -4130,8 +4072,8 @@ class LibraryView(discord.ui.View):
     async def select_action(self, interaction, select):
         label = select.values[0]
         action = LIBRARY_ACTIONS[label]
-        if action in (favorite, favorites, playlist_list, history, mystats, leaderboard):
-            return await action(interaction)
+        if action in (favorite, favorites, playlist_list, history, my_history, mystats, leaderboard):
+            return await run_library(interaction, action)
         await interaction.response.send_modal(LibraryModal(label, action))
 
 
@@ -4159,6 +4101,8 @@ async def help_command(interaction: discord.Interaction):
         "`/player` opens playback controls, the queue and Save.\n"
         "`/library` opens favorites, playlists, history and stats.\n"
         "`/help` shows this guide.\n"
+        "Join my voice channel to queue, pause or resume.\\n"
+        "Choose My recent requests in /library for your own plays here.\\n"
         "Skip, Stop, Shuffle, Repeat, Auto-DJ and Volume require Manage Server. "
         "Stop clears the queue and leaves voice. Skip turns repeat off.",
     )
@@ -4168,4 +4112,7 @@ if __name__ == "__main__":
     token = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
     if not token or token == "put-your-discord-bot-token-here":
         raise SystemExit("Set DISCORD_BOT_TOKEN in .env before starting Echo Deck.")
+    TEMP_DIR.mkdir(parents=True, exist_ok=True)
+    STATS_DB.parent.mkdir(parents=True, exist_ok=True)
+    init_stats_db()
     bot.run(token)

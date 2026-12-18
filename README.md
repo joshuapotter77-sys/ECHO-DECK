@@ -11,6 +11,12 @@ Echo Deck is a Discord music bot you run yourself. It joins a voice channel, pla
 5. Run `docker compose up -d --build`. Run `docker compose logs -f` to check that the bot synced its commands and connected to Discord.
 6. Join a voice channel and run `/play` from a text channel on that server.
 
+## Changes in v2.1.0
+
+Choose **My recent requests** under `/library` to see your last ten tracks played on this server. The reply is visible to you. **Recent tracks** still shows server history, including who requested a song. A private reply does not hide your requests from that shared history.
+
+See [the change log and test plan](REVIEW-2.1.md). No database migration or new bot permissions are required.
+
 ## Four slash commands
 
 | Command | Action |
@@ -20,7 +26,7 @@ Echo Deck is a Discord music bot you run yourself. It joins a voice channel, pla
 | `/library` | Save and play favorites, manage playlists or check recent tracks and stats. |
 | `/help` | Show a quick guide in Discord. |
 
-Pause / Resume, Queue and Save are available to everyone. Skip, Stop, Shuffle, Repeat, Auto-DJ and Volume require Manage Server or equivalent. Repeat loops the current track. Skip cancels repeat. Stop clears the queue and disconnects from voice.
+Join the active voice channel to queue, pause or resume. Queue viewing and Save remain available to everyone. Skip, Stop, Shuffle, Repeat, Auto-DJ and Volume require Manage Server or equivalent. Repeat loops the current track. Skip cancels repeat. Stop clears the queue and disconnects from voice.
 
 Volume is shared across the server and resets when the bot restarts. Auto-DJ, listening history, request stats, favorites and playlists are stored in SQLite. Keep the database when upgrading. Use the same Discord application and restart the bot to sync the new command list.
 
